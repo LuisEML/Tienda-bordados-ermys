@@ -126,6 +126,8 @@ function CheckoutContent() {
       } else {
         alert("Hubo un error al procesar tu orden.");
         console.log(data.url)
+        console.error("Respuesta de /api/checkout:", data);
+         alert(data.error || "Hubo un error al procesar tu orden.");
       }
     } catch (error) {
       console.error("Error en el checkout:", error);

@@ -1,52 +1,61 @@
 import { NextResponse } from "next/server";
-import { MercadoPagoConfig } from "mercadopago";
-import { createClient } from "@supabase/supabase-js"; // 💡 Importamos Supabase
-import { line, picture } from "framer-motion/client";
-import { Currency } from "lucide-react";
+import { createClient } from "@supabase/supabase-js";
 
-// 1. Inicializamos Stripe de forma segura
-const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-
-// 2. Inicializamos Mercado Pago
-const mpClient = new MercadoPagoConfig({
-  accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN || "",
-});
-
-// 3. Inicializamos el cliente de Supabase para el backend (con Service Role Key para saltar RLS)
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!; // 🚨 Asegúrate de tener esta variable en tu .env
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
 export async function POST(req: Request) {
   try {
-    // Recibimos los productos, los datos de dirección y la pasarela elegida
     const { items, datosEnvio, metodoPago, costoEnvio } = await req.json();
     const origin = req.headers.get("origin");
 
-    if (!items || items.length === 0) {
+    if (!items || !Array.isArray(items) || items.length === 0) {
       return NextResponse.json({ error: "El carrito está vacío" }, { status: 400 });
-      
     }
 
+    // =================================================================
+    // 💡 PASO 0: VALIDAR STOCK EN SUCURSAL MATRIZ Y PRECIOS EN SUPABASE
+    // =================================================================
+    const { data: sucursalMatriz, error: errMatriz } = await supabase
+      .from("sucursales")
+      .select("id")
+      .eq("nombre", "Sucursal Matriz")
+      .maybeSingle();
 
-    // =================================================================
-    // 💡 PASO 0: VALIDAR Y OBTENER LOS PRECIOS REALES DESDE SUPABASE (SEGURIDAD)
-    // =================================================================
-    const itemsValidados = [];
+    if (errMatriz || !sucursalMatriz?.id) {
+      console.error("Error al buscar Sucursal Matriz:", errMatriz);
+      return NextResponse.json(
+        { error: "No se encontró la Sucursal Matriz configurada." },
+        { status: 500 }
+      );
+    }
+
+    const registrosPreliminares: any[] = [];
+    const piezasPorProducto: Record<string, number> = {};
 
     for (const item of items) {
-      // Consultamos la variante en Supabase para obtener su precio específico
+      const cantidadComprada = Number(item.cantidad);
+      if (!cantidadComprada || cantidadComprada <= 0) {
+        return NextResponse.json(
+          { error: `Cantidad inválida para ${item.nombre || "un producto"}.` },
+          { status: 400 }
+        );
+      }
+
       const { data: variacionDB, error: errVar } = await supabase
         .from("variaciones")
-        .select("id, talla, color_nombre, stock, precio_menudeo, precio_mayoreo, producto_id")
+        .select("id, talla, color_nombre, precio_menudeo, precio_mayoreo, producto_id")
         .eq("id", item.id)
         .single();
 
       if (errVar || !variacionDB) {
-        return NextResponse.json({ error: `La variante del producto ${item.nombre} ya no está disponible.` }, { status: 400 });
+        return NextResponse.json(
+          { error: `La variante del producto ${item.nombre || ""} ya no está disponible.` },
+          { status: 400 }
+        );
       }
 
-      // Consultamos el producto base por si necesitamos el precio general
       const { data: productoDB, error: errProd } = await supabase
         .from("productos")
         .select("id, nombre, precio_menudeo, precio_mayoreo, cantidad_minima_mayoreo")
@@ -54,47 +63,86 @@ export async function POST(req: Request) {
         .single();
 
       if (errProd || !productoDB) {
-        return NextResponse.json({ error: `Producto principal no encontrado.` }, { status: 400 });
+        return NextResponse.json(
+          { error: "Producto principal no encontrado." },
+          { status: 400 }
+        );
       }
 
-      // Validamos stock suficiente
-      if (variacionDB.stock < Number(item.cantidad)) {
-        return NextResponse.json({ error: `Stock insuficiente para ${productoDB.nombre} (Talla: ${variacionDB.talla}). Disponibles: ${variacionDB.stock}` }, { status: 400 });
+      const { data: stockMatrizDB, error: errStock } = await supabase
+        .from("stock_sucursales")
+        .select("stock")
+        .eq("sucursal_id", sucursalMatriz.id)
+        .eq("variacion_id", variacionDB.id)
+        .maybeSingle();
+
+      if (errStock) {
+        console.error("Error consultando stock_sucursales:", errStock);
+        return NextResponse.json(
+          { error: "Error al verificar el inventario disponible." },
+          { status: 500 }
+        );
       }
 
-      // Aplicamos la lógica de precios: Si la variante tiene precio propio, se usa; si no, el del producto base
-      const cantidadComprada = Number(item.cantidad);
-      const minMayoreo = Number(productoDB.cantidad_minima_mayoreo || 12);
-      const esMayoreo = cantidadComprada >= minMayoreo;
+      const stockDisponible = Number(stockMatrizDB?.stock ?? 0);
 
-      let precioUnitarioReal = Number(variacionDB.precio_menudeo ?? productoDB.precio_menudeo);
-      
-      if (esMayoreo) {
-        const precioMayoreoReal = Number(variacionDB.precio_mayoreo ?? productoDB.precio_mayoreo);
-        if (precioMayoreoReal > 0) {
-          precioUnitarioReal = precioMayoreoReal;
-        }
+      if (stockDisponible < cantidadComprada) {
+        return NextResponse.json(
+          {
+            error: `Stock insuficiente para ${productoDB.nombre} (Talla: ${variacionDB.talla || "U"}). Disponibles: ${stockDisponible}`,
+          },
+          { status: 400 }
+        );
       }
 
-      itemsValidados.push({
-        ...item,
-        precio: precioUnitarioReal, // 🔒 Precio oficial validado directamente de la BD
-        producto_id_principal: productoDB.id,
-        talla: variacionDB.talla,
-        color: variacionDB.color_nombre,
+      piezasPorProducto[productoDB.id] =
+        (piezasPorProducto[productoDB.id] || 0) + cantidadComprada;
+
+      registrosPreliminares.push({
+        itemOriginal: item,
+        variacionDB,
+        productoDB,
+        cantidadComprada,
       });
     }
 
+    const itemsValidados = registrosPreliminares.map(
+      ({ itemOriginal, variacionDB, productoDB, cantidadComprada }) => {
+        const minMayoreo = Number(productoDB.cantidad_minima_mayoreo || 12);
+        const totalPiezasProducto = piezasPorProducto[productoDB.id] || cantidadComprada;
+        const esMayoreo = totalPiezasProducto >= minMayoreo;
 
+        let precioUnitarioReal = Number(
+          variacionDB.precio_menudeo ?? productoDB.precio_menudeo
+        );
 
+        if (esMayoreo) {
+          const precioMayoreoReal = Number(
+            variacionDB.precio_mayoreo ?? productoDB.precio_mayoreo
+          );
+          if (precioMayoreoReal > 0) {
+            precioUnitarioReal = precioMayoreoReal;
+          }
+        }
 
-    // 💡 Calculamos el total real de la orden en el servidor para mayor seguridad
-    const totalProductos = items.reduce((acc: number, item: any) => acc + (item.precio * item.cantidad), 0);
+        return {
+          ...itemOriginal,
+          id: variacionDB.id,
+          nombre: productoDB.nombre,
+          cantidad: cantidadComprada,
+          precio: precioUnitarioReal,
+          producto_id_principal: productoDB.id,
+          talla: variacionDB.talla || "U",
+          color: variacionDB.color_nombre || "Único",
+        };
+      }
+    );
+
+    const totalProductos = itemsValidados.reduce(
+      (acc: number, item: any) => acc + item.precio * item.cantidad,
+      0
+    );
     const totalOrden = totalProductos + Number(costoEnvio || 0);
-    //const totalOrden = totalProductos; 
-
-
-
 
     // =================================================================
     // 🏠 PASO 1: REGISTRAR LA ORDEN MAESTRA EN SUPABASE (Tabla: ordenes)
@@ -105,9 +153,9 @@ export async function POST(req: Request) {
         {
           nombre_cliente: datosEnvio?.nombre || "No especificado",
           telefono: datosEnvio?.telefono || "No especificado",
-          direccion: datosEnvio?.referencias 
-            ? `${datosEnvio.direccion} (Ref: ${datosEnvio.referencias})` 
-            : (datosEnvio?.direccion || ""),
+          direccion: datosEnvio?.referencias
+            ? `${datosEnvio.direccion} (Ref: ${datosEnvio.referencias})`
+            : datosEnvio?.direccion || "",
           ciudad: datosEnvio?.ciudad || "",
           codigo_postal: datosEnvio?.codigoPostal || "",
           estado: datosEnvio?.estado || "",
@@ -121,20 +169,23 @@ export async function POST(req: Request) {
 
     if (errorOrden || !nuevaOrden) {
       console.error("Error al crear la orden en Supabase:", errorOrden);
-      return NextResponse.json({ error: "No se pudo registrar la orden base." }, { status: 500 });
+      return NextResponse.json(
+        { error: "No se pudo registrar la orden base." },
+        { status: 500 }
+      );
     }
 
     // =================================================================
     // 📦 PASO 2: GUARDAR LOS DETALLES DE LOS PRODUCTOS (Tabla: detalles_orden)
     // =================================================================
-    const detallesProductos = items.map((item: any) => ({
-      orden_id: nuevaOrden.id,                  // Enlazamos al ID que Supabase acaba de generar
-      producto_id: item.producto_id_principal,   // ID del producto padre
-      variacion_id: item.id,                     // ID de la variante (talla/color)
-      cantidad: Number(item.cantidad),
-      precio_unitario: Number(item.precio),
-      talla: item.talla || "U",
-      color: item.color || "Único",
+    const detallesProductos = itemsValidados.map((item: any) => ({
+      orden_id: nuevaOrden.id,
+      producto_id: item.producto_id_principal,
+      variacion_id: item.id,
+      cantidad: item.cantidad,
+      precio_unitario: item.precio,
+      talla: item.talla,
+      color: item.color,
     }));
 
     const { error: errorDetalles } = await supabase
@@ -143,15 +194,27 @@ export async function POST(req: Request) {
 
     if (errorDetalles) {
       console.error("Error al guardar detalles de la orden:", errorDetalles);
-      // Nota: Opcionalmente podrías borrar la orden maestra aquí si falla para no dejar basura
-      return NextResponse.json({ error: "No se pudieron guardar los detalles de los productos." }, { status: 500 });
+      await supabase.from("ordenes").delete().eq("id", nuevaOrden.id);
+      return NextResponse.json(
+        { error: "No se pudieron guardar los detalles de los productos." },
+        { status: 500 }
+      );
     }
 
     // ==========================================
     // 💳 FLUJO DE STRIPE (INTEGRADO)
     // ==========================================
     if (metodoPago === "stripe") {
-      const line_items = items.map((item: any) => {
+      if (!process.env.STRIPE_SECRET_KEY) {
+        return NextResponse.json(
+          { error: "Falta configurar STRIPE_SECRET_KEY en el servidor." },
+          { status: 500 }
+        );
+      }
+
+      const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+
+      const line_items = itemsValidados.map((item: any) => {
         const foto = item.imagen_url || item.imagen || "";
         const fotoLimpia = foto.replace(/[{}]/g, "").trim();
 
@@ -159,149 +222,166 @@ export async function POST(req: Request) {
           price_data: {
             currency: "mxn",
             product_data: {
-              name: `${item.nombre} - Talla: ${item.talla || "U"} / Color: ${item.color || "Único"}`,
+              name: `${item.nombre} - Talla: ${item.talla} / Color: ${item.color}`,
               images: fotoLimpia ? [fotoLimpia] : [],
             },
-            unit_amount: Math.round(item.precio * 100), // En centavos
+            unit_amount: Math.round(item.precio * 100),
           },
-          quantity: item.amount || item.cantidad,
+          quantity: item.cantidad,
         };
       });
 
-      // Agregar Costo de Envío a Stripe si aplica
-      if(costoEnvio && Number(costoEnvio) >0){
-         line_items.push({
-           price_data:{
-             currency: "mxn",
-             product_data: {
-               name: "Costo de Envío",
-               description: "Envío a domicílio",
-             },
-             unit_amount: Math.round(Number(costoEnvio) * 100) // En centavos
-           },
-           quantity: 1,
-         })
-       }
+      if (costoEnvio && Number(costoEnvio) > 0) {
+        line_items.push({
+          price_data: {
+            currency: "mxn",
+            product_data: {
+              name: "Costo de Envío",
+              images: [],
+            },
+            unit_amount: Math.round(Number(costoEnvio) * 100),
+          },
+          quantity: 1,
+        });
+      }
 
-      // Creamos la sesión en Stripe e inyectamos el orden_id en metadata
+      const baseUrl =
+        process.env.NEXT_PUBLIC_APP_URL ||
+        origin ||
+        "https://www.ropatipicaermys.com.mx";
+
       const session = await stripe.checkout.sessions.create({
         payment_method_types: ["card"],
         line_items,
         mode: "payment",
         metadata: {
-          orden_id: nuevaOrden.id, // 💡 Clave para identificar esta compra en el Webhook de Stripe
+          orden_id: nuevaOrden.id,
           nombre_cliente: datosEnvio?.nombre || "No especificado",
           telefono: datosEnvio?.telefono || "No especificado",
           direccion: `${datosEnvio?.direccion}, CP ${datosEnvio?.codigoPostal}, ${datosEnvio?.ciudad}, ${datosEnvio?.estado}`,
         },
-        success_url: `${origin}/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${origin}/checkout`,
+        success_url: `${baseUrl}/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${baseUrl}/checkout`,
       });
 
       return NextResponse.json({ url: session.url });
     }
 
-   // ==========================================
-  // 🛒 FLUJO DE MERCADO PAGO (DETALLES E IMÁGENES GARANTIZADAS)
-  // ==========================================
-  if (metodoPago === "mercadopago") {
-    const mpItems = items.map((item: any) => {
-      // 1. Limpieza de URL de la imagen
-      const foto = item.imagen_url || item.imagen || "";
-      let fotoLimpia = foto.replace(/[{}]/g, "").trim();
-
-      if (fotoLimpia && !fotoLimpia.startsWith("http")) {
-        const dominioPublico = (process.env.APP_URL || origin || "https://www.ropatipicaermys.com.mx").replace(/\/$/, "");
-        const rutaFoto = fotoLimpia.startsWith("/") ? fotoLimpia : `/${fotoLimpia}`;
-        fotoLimpia = `${dominioPublico}${rutaFoto}`;
+    // ==========================================
+    // 🛒 FLUJO DE MERCADO PAGO
+    // ==========================================
+    if (metodoPago === "mercadopago") {
+      if (!process.env.MERCADOPAGO_ACCESS_TOKEN) {
+        return NextResponse.json(
+          { error: "Falta configurar MERCADOPAGO_ACCESS_TOKEN en el servidor." },
+          { status: 500 }
+        );
       }
 
-      // 2. Construcción de Variantes (Talla y Color)
-      const variacionTexto = [
-        item.talla ? `Talla: ${item.talla}` : null,
-        item.color ? `Color: ${item.color}` : null
-      ].filter(Boolean).join(" / ");
+      const baseUrl = (
+        process.env.NEXT_PUBLIC_APP_URL ||
+        origin ||
+        "https://www.ropatipicaermys.com.mx"
+      ).replace(/\/$/, "");
 
-      // 💡 TRUCO CLAVE: Unir la variante directamente al Título
-      // De esta forma Checkout Pro muestra la talla y color en el encabezado principal del pago
-      const tituloCompleto = variacionTexto 
-        ? `${item.nombre} (${variacionTexto})`
-        : String(item.nombre);
+      const mpItems = itemsValidados.map((item: any) => {
+        const foto = item.imagen_url || item.imagen || "";
+        let fotoLimpia = foto.replace(/[{}]/g, "").trim();
 
-      return {
-        id: String(item.id || item.producto_id_principal),
-        title: tituloCompleto, 
-        description: variacionTexto || `Producto: ${item.nombre}`,
-        picture_url: fotoLimpia.startsWith("https") ? fotoLimpia : undefined,
-        category_id: "clothing",
-        quantity: Number(item.cantidad),
-        unit_price: Number(item.precio),
-        currency_id: "MXN",
-      };
-    });
+        if (fotoLimpia && !fotoLimpia.startsWith("http")) {
+          const dominioPublico = (process.env.APP_URL || baseUrl).replace(/\/$/, "");
+          const rutaFoto = fotoLimpia.startsWith("/") ? fotoLimpia : `/${fotoLimpia}`;
+          fotoLimpia = `${dominioPublico}${rutaFoto}`;
+        }
 
-    // 3. Agregar Costo de Envío
-    if (costoEnvio && Number(costoEnvio) > 0) {
-      mpItems.push({
-        id: "costo-envio",
-        title: "Costo de Envío",
-        description: "Envío a domicilio",
-        picture_url: undefined,
-        category_id: "shipping",
-        quantity: 1,
-        unit_price: Number(costoEnvio),
-        currency_id: "MXN",
+        const variacionTexto = [
+          item.talla ? `Talla: ${item.talla}` : null,
+          item.color ? `Color: ${item.color}` : null,
+        ]
+          .filter(Boolean)
+          .join(" / ");
+
+        const tituloCompleto = variacionTexto
+          ? `${item.nombre} (${variacionTexto})`
+          : String(item.nombre);
+
+        return {
+          id: String(item.id),
+          title: tituloCompleto,
+          description: variacionTexto || `Producto: ${item.nombre}`,
+          picture_url: fotoLimpia.startsWith("https") ? fotoLimpia : undefined,
+          category_id: "clothing",
+          quantity: item.cantidad,
+          unit_price: item.precio,
+          currency_id: "MXN",
+        };
       });
-    }
 
-    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || origin || "https://www.ropatipicaermys.com.mx";
+      if (costoEnvio && Number(costoEnvio) > 0) {
+        mpItems.push({
+          id: "costo-envio",
+          title: "Costo de Envío",
+          description: "Envío a domicilio",
+          picture_url: undefined,
+          category_id: "shipping",
+          quantity: 1,
+          unit_price: Number(costoEnvio),
+          currency_id: "MXN",
+        });
+      }
 
-    const responseMP = await fetch("https://api.mercadopago.com/checkout/preferences", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.MERCADOPAGO_ACCESS_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        items: mpItems,
-        external_reference: String(nuevaOrden.id),
-        statement_descriptor: "ROPA ERMYS",
-        notification_url: `${baseUrl}/api/webhooks/mercadopago`,
-        payer: {
-          name: datosEnvio?.nombre?.trim() || "Cliente",
-          phone: datosEnvio?.telefono ? { number: String(datosEnvio.telefono).replace(/\D/g, "") } : undefined,
-          address: {
-            street_name: datosEnvio?.direccion || undefined,
-            zip_code: datosEnvio?.codigoPostal || undefined,
+      const responseMP = await fetch("https://api.mercadopago.com/checkout/preferences", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.MERCADOPAGO_ACCESS_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          items: mpItems,
+          external_reference: String(nuevaOrden.id),
+          statement_descriptor: "ROPA ERMYS",
+          notification_url: `${baseUrl}/api/webhooks/mercadopago`,
+          payer: {
+            name: datosEnvio?.nombre?.trim() || "Cliente",
+            phone: datosEnvio?.telefono
+              ? { number: String(datosEnvio.telefono).replace(/\D/g, "") }
+              : undefined,
+            address: {
+              street_name: datosEnvio?.direccion || undefined,
+              zip_code: datosEnvio?.codigoPostal || undefined,
+            },
           },
-        },
-        back_urls: {
-          success: `${baseUrl}/success`,
-          failure: `${baseUrl}/checkout`,
-          pending: `${baseUrl}/success`,
-        },
-        auto_return: "approved",
-        metadata: {
-          orden_id: nuevaOrden.id,
-          direccion_completa: `${datosEnvio?.direccion || ""}, CP ${datosEnvio?.codigoPostal || ""}, ${datosEnvio?.ciudad || ""}, ${datosEnvio?.estado || ""}`,
-        },
-      }),
-    });
+          back_urls: {
+            success: `${baseUrl}/success`,
+            failure: `${baseUrl}/checkout`,
+            pending: `${baseUrl}/success`,
+          },
+          ...(baseUrl.startsWith("https://") ? { auto_return: "approved" } : {}),
+          metadata: {
+            orden_id: nuevaOrden.id,
+            direccion_completa: `${datosEnvio?.direccion || ""}, CP ${datosEnvio?.codigoPostal || ""}, ${datosEnvio?.ciudad || ""}, ${datosEnvio?.estado || ""}`,
+          },
+        }),
+      });
 
-    const preference = await responseMP.json();
+      const preference = await responseMP.json();
 
-    // 🔍 ESTE LOG SALDRÁ EN LA TERMINAL DEL SERVIDOR (NO EN EL NAVEGADOR)
-    console.log("=== PREFERENCIA MP CREADA CON ÉXITO ===");
-    console.log(JSON.stringify(preference.items, null, 2));
+      if (!responseMP.ok) {
+        console.error("Error Mercado Pago:", preference);
+        return NextResponse.json(
+          { error: preference.message || "Error en Mercado Pago" },
+          { status: responseMP.status }
+        );
+      }
 
-    if (!responseMP.ok) {
-      console.error("Error Mercado Pago:", preference);
-      return NextResponse.json({ error: preference.message || "Error en Mercado Pago" }, { status: responseMP.status });
+      const urlRedireccion = preference.init_point || preference.sandbox_init_point;
+      return NextResponse.json({ url: urlRedireccion });
     }
 
-    const urlRedireccion = preference.init_point || preference.sandbox_init_point;
-    return NextResponse.json({ url: urlRedireccion });
-  }
+    return NextResponse.json(
+      { error: "Método de pago no válido." },
+      { status: 400 }
+    );
   } catch (err: any) {
     console.error("Error en API Checkout:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });

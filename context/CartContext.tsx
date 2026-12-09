@@ -35,19 +35,36 @@ const CarritoContext = createContext<CarritoContextType | undefined>(undefined);
 
 export function CartProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ProductoCarrito[]>([]);
+  const [hidratado, setHidratado] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   
   const abrirCarrito = () => setIsDrawerOpen(true);
   const cerrarCarrito = () => setIsDrawerOpen(false);
 
   useEffect(() => {
-    const carritoGuardado = localStorage.getItem("carrito-ermy");
-    if (carritoGuardado) setItems(JSON.parse(carritoGuardado));
+    try {
+      const carritoGuardado = localStorage.getItem("carrito-ermy");
+      if (carritoGuardado) {
+        const parsed = JSON.parse(carritoGuardado);
+        if (Array.isArray(parsed)) {
+          setItems(parsed);
+        }
+      }
+    } catch (err) {
+      console.error("Error al leer carrito de localStorage:", err);
+    } finally {
+      setHidratado(true);
+    }
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("carrito-ermy", JSON.stringify(items));
-  }, [items]);
+    if (!hidratado) return;
+    try {
+      localStorage.setItem("carrito-ermy", JSON.stringify(items));
+    } catch (err) {
+      console.error("Error al guardar carrito en localStorage:", err);
+    }
+  }, [items, hidratado]);
 
   const agregarProducto = (producto: any) => {
     setItems((prev) => {

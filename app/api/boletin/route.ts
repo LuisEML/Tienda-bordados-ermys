@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { Resend } from "resend";
 import { createClient } from "@supabase/supabase-js";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -12,11 +11,12 @@ const supabase = createClient(
 export async function POST(req: Request) {
   try {
     const { email } = await req.json();
-
+    
+    const resend = new Resend(process.env.RESEND_API_KEY);
     if (!email || !email.includes("@")) {
       return NextResponse.json({ error: "Email inválido" }, { status: 400 });
     }
-
+    
     // 1. Guardar en Supabase
     const { error: dbError } = await supabase
       .from("suscriptores")

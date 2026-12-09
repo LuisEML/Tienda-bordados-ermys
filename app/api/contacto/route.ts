@@ -2,14 +2,15 @@ import { NextResponse } from "next/server";
 import { Resend } from "resend";
 import {supabase} from "@/lib/supabase";
 
-// Inicializamos Resend con tu llave secreta
-const resend = new Resend(process.env.RESEND_API_KEY);
+
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { nombre, email, telefono, interes, metodoContacto, mensaje } = body;
 
+    // Inicializamos Resend con tu llave secreta
+    const resend = new Resend(process.env.RESEND_API_KEY);
     // Validación básica de seguridad
     if (!nombre || !email || !mensaje) {
       return NextResponse.json(

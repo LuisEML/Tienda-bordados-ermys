@@ -63,6 +63,7 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
   const resolvedParams = await params;
   const id = resolvedParams.id;
 
+
   // Traemos el producto con sus relaciones (incluyendo guia_tallas_general_url de categorias)
   const { data: producto, error } = await supabase
     .from("productos")
@@ -101,8 +102,46 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
     .eq("disponible_en_linea", true) // 👈 Agregas esta validación
     .neq("id", id)
     .limit(4);
+  
+    
+  // 1. Obtener el ID de "Sucursal Matriz"
+  const { data: sucursalMatriz } = await supabase
+    .from("sucursales")
+    .select("id, nombre")
+    .eq("nombre", "Sucursal Matriz")
+    .maybeSingle();
+
+  const listaVariaciones = Array.isArray(producto.variaciones) ? producto.variaciones : [];
+  const variacionIds = listaVariaciones.map((v: any) => v.id).filter(Boolean);
+
+  const mapaStockMatriz = new Map<string, number>();
+
+  // 2. Consultar stock_sucursales solo para Sucursal Matriz
+  if (sucursalMatriz?.id && variacionIds.length > 0) {
+    const { data: stocksMatriz, error: errorStockMatriz } = await supabase
+      .from("stock_sucursales")
+      .select("variacion_id, stock")
+      .eq("sucursal_id", sucursalMatriz.id)
+      .in("variacion_id", variacionIds);
+
+    if (!errorStockMatriz && stocksMatriz) {
+      stocksMatriz.forEach((row: any) => {
+        mapaStockMatriz.set(row.variacion_id, Number(row.stock) || 0);
+      });
+    }
+  }
+
+  // 3. Reemplazar el stock de cada variación por el stock real de Sucursal Matriz
+  const productoConStockMatriz = {
+    ...producto,
+    variaciones: listaVariaciones.map((v: any) => ({
+      ...v,
+      stock: mapaStockMatriz.has(v.id) ? mapaStockMatriz.get(v.id)! : 0,
+    })),
+  };
 
   const prendasSimilares = (similaresData || []) as any[];
+ 
 
   return (
     <main className="min-h-screen bg-stone-50 py-12 md:py-20 px-6">
@@ -114,8 +153,7 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
         Volver al catálogo
       </Link>
       <div className="max-w-7xl mx-auto">
-        <VistaProducto producto={producto} />
-
+        <VistaProducto producto={productoConStockMatriz} />
         {prendasSimilares && prendasSimilares.length > 0 && (
           <section className="mt-24 pt-12 border-t border-stone-200/60">
             <h2 className="font-serif text-2xl italic text-stone-800 tracking-wide mb-8">

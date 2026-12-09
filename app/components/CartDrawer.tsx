@@ -30,24 +30,22 @@ export default function CarritoDrawer({ isOpen, onClose }: { isOpen: boolean; on
   const router = useRouter();   
 
   const handleCheckout = () => {
-      if (onClose) onClose(); 
+    if (onClose) onClose();
 
-      const productoEnCarrito = items[items.length - 1]; 
+    const productoEnCarrito = items[items.length - 1];
 
-      // 1. Lanzamos una notificación personalizada bonita
-      toast.loading("Preparando tu checkout...", {
-        duration: 1000, // Se oculta al cambiar de página
-      });
+    const toastId = toast.loading("Preparando tu checkout...");
 
-      setTimeout(()=> {
-      if (productoEnCarrito && productoEnCarrito.producto_id_principal) {
-          window.location.href = `/checkout?id=${productoEnCarrito.producto_id_principal}`;
-      } else if (productoEnCarrito && productoEnCarrito.id) {
-          window.location.href = `/checkout?id=${productoEnCarrito.id}`;
-      } else {
-          window.location.href = "/checkout";
-      }
-      }, 600);  
+    const destino = productoEnCarrito?.producto_id_principal
+      ? `/checkout?id=${productoEnCarrito.producto_id_principal}`
+      : productoEnCarrito?.id
+        ? `/checkout?id=${productoEnCarrito.id}`
+        : "/checkout";
+
+    setTimeout(() => {
+      toast.dismiss(toastId);
+      router.push(destino);
+    }, 300);
   };
 
   const handleRestar = (item: any) => {

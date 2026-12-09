@@ -1,7 +1,5 @@
 import { Resend } from "resend";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-
 interface DatosNotificacion {
   ordenId: string | number;
   nombreCliente: string;
@@ -41,10 +39,17 @@ export async function enviarNotificacionNuevaVenta(datos: DatosNotificacion) {
     .join("");
 
   try {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) {
+      console.warn("RESEND_API_KEY no está configurada; se omitió el envío de correo.");
+      return { success: false, error: "RESEND_API_KEY no configurada" };
+    }
+
+    const resend = new Resend(apiKey);
+
     const data = await resend.emails.send({
-      from: "Confecciones ERMYS <contacto@ropatipicaermys.com.mx>", // Cambia por tu dominio verificado en producción
+      from: "Confecciones ERMYS <contacto@ropatipicaermys.com.mx>",
       to: [adminEmail],
-      // 2. Dirección de respuesta directa para mejorar reputación SPF/DKIM
       replyTo: "contacto@ropatipicaermys.com.mx",
       subject: `Nueva venta recibida - Orden #${datos.ordenId}`,
       html: `
