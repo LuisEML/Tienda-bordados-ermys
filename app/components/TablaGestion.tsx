@@ -31,6 +31,7 @@ import { generarEnlaceWhatsApp } from "@/lib/whatsapp";
 interface Categoria {
   id: string;
   nombre: string;
+  parent_id?: string | null;
 }
 
 interface Variacion {
@@ -195,6 +196,26 @@ export default function TablaGestionProductos({
   // nuevo useState
   const [productoExpandidoId, setProductoExpandidoId] = useState<string | null>(null);
 
+
+  interface Categoria {
+  id: string;
+  nombre: string;
+  parent_id?: string | null;
+  }
+
+  // Dentro de TablaGestionProductos:
+  const [sucursalId, setSucursalId] = useState<string | null>(null);
+  const [stockPorSucursalMap, setStockPorSucursalMap] = useState<Record<string, number>>({});
+  const [subcategoriaSeleccionada, setSubcategoriaSeleccionada] = useState<string>("todas");
+
+  const obtenerStockVariacion = (v: Variacion) => {
+    if (sucursalId && Object.prototype.hasOwnProperty.call(stockPorSucursalMap, v.id)) {
+      return Number(stockPorSucursalMap[v.id] ?? 0);
+    }
+    return Number(v.stock ?? 0);
+  };
+
+
   // ==========================================
   // 4. EFECTOS (CICLO DE VIDA)
   // ==========================================
@@ -204,12 +225,53 @@ export default function TablaGestionProductos({
 
   useEffect(() => {
     const cargarCategorias = async () => {
-      const { data, error } = await supabase.from("categorias").select("id, nombre").order("nombre");
+      const { data, error } = await supabase
+        .from("categorias")
+        .select("id, nombre, parent_id")
+        .order("nombre");
       if (data) setCategoriasDisponibles(data);
       if (error) console.error("Error cargando categorías:", error.message);
     };
     cargarCategorias();
   }, []);
+
+  useEffect(() => {
+    const idGuardado =
+      typeof window !== "undefined" ? localStorage.getItem("sucursal_activa_id") : null;
+    setSucursalId(idGuardado);
+  }, []);
+
+  useEffect(() => {
+    const cargarStockSucursal = async () => {
+      if (!sucursalId || productos.length === 0) {
+        setStockPorSucursalMap({});
+        return;
+      }
+
+      const variacionIds = productos.flatMap((p) => (p.variaciones || []).map((v) => v.id));
+      if (variacionIds.length === 0) return;
+
+      const { data, error } = await supabase
+        .from("stock_sucursales")
+        .select("variacion_id, stock")
+        .eq("sucursal_id", sucursalId)
+        .in("variacion_id", variacionIds);
+
+      if (error) {
+        console.error("Error cargando stock_sucursales:", error.message);
+        return;
+      }
+
+      const mapa: Record<string, number> = {};
+      (data || []).forEach((row: any) => {
+        mapa[row.variacion_id] = Number(row.stock ?? 0);
+      });
+      setStockPorSucursalMap(mapa);
+    };
+
+    cargarStockSucursal();
+  }, [productos, sucursalId]);
+
 
   useEffect(() => {
     if (pestanaActiva === "suscriptores" && suscriptores.length === 0) {
@@ -235,31 +297,55 @@ export default function TablaGestionProductos({
   );
 
   // Filtro integrado con Canal (Online / POS / Todos) + Búsqueda + Estado
+    const listaCats = categoriasDisponibles.length > 0 ? categoriasDisponibles : categorias;
+  const categoriasPrincipales = listaCats.filter((c) => !c.parent_id);
+  const subcategoriasDisponibles =
+    categoriaSeleccionada === "todas" || categoriaSeleccionada === "agotados"
+      ? []
+      : listaCats.filter((c) => String(c.parent_id) === String(categoriaSeleccionada));
+
+  // Filtro integrado con Canal (Online / POS / Todos) + Búsqueda + Estado
   const productosFiltrados = productos
     .filter((prod) => {
       // 1. Filtro por Canal de Venta
       if (canalFiltro === "online" && !prod.disponible_en_linea) return false;
       if (canalFiltro === "pos" && prod.disponible_en_linea) return false;
 
-      // 2. Filtro por Búsqueda
+            // 2. Filtro por Búsqueda (normalizada, segura y con categoría)
+      const terminoBusqueda = busqueda.trim().toLowerCase();
+      const nombreCatProd = (prod.categorias?.nombre || "").toLowerCase();
       const coincideBusqueda =
-        prod.nombre?.toLowerCase().includes(busqueda.toLowerCase()) ||
-        prod.variaciones?.some((v: Variacion) => v.sku?.toLowerCase().includes(busqueda.toLowerCase()));
+        !terminoBusqueda ||
+        (prod.nombre || "").toLowerCase().includes(terminoBusqueda) ||
+        nombreCatProd.includes(terminoBusqueda) ||
+        (prod.variaciones || []).some((v: Variacion) =>
+          (v.sku || "").toLowerCase().includes(terminoBusqueda)
+        );
+
 
       // 3. Filtro por Categoría
       let coincideCategoria = false;
       if (categoriaSeleccionada === "todas") {
         coincideCategoria = true;
       } else if (categoriaSeleccionada === "agotados") {
-        const stockTotal = prod.variaciones?.reduce((acc, v) => acc + (v.stock || 0), 0) ?? 0;
+        const stockTotal = prod.variaciones?.reduce((acc, v) => acc + obtenerStockVariacion(v), 0) ?? 0;
         coincideCategoria = stockTotal === 0;
+      } else if (subcategoriaSeleccionada !== "todas") {
+        coincideCategoria = String(prod.categoria_id) === String(subcategoriaSeleccionada);
       } else {
-        coincideCategoria = String(prod.categoria_id) === String(categoriaSeleccionada);
+        const idsPermitidos = new Set([
+          String(categoriaSeleccionada),
+          ...subcategoriasDisponibles.map((sub) => String(sub.id)),
+        ]);
+        coincideCategoria = idsPermitidos.has(String(prod.categoria_id));
       }
 
       // 4. Filtro por Estado de Stock
-      const tieneStockBajo = prod.variaciones?.some((v: Variacion) => Number(v.stock) >= 1 && Number(v.stock) <= 2);
-      const stockTotal = prod.variaciones?.reduce((acc, v: Variacion) => acc + Number(v.stock || 0), 0) ?? 0;
+      const tieneStockBajo = prod.variaciones?.some((v: Variacion) => {
+        const s = obtenerStockVariacion(v);
+        return s >= 1 && s <= 2;
+      });
+      const stockTotal = prod.variaciones?.reduce((acc, v: Variacion) => acc + obtenerStockVariacion(v), 0) ?? 0;
       const estaAgotado = stockTotal === 0;
       const estaDisponible = stockTotal > 0 && !tieneStockBajo;
 
@@ -271,8 +357,8 @@ export default function TablaGestionProductos({
       return coincideBusqueda && coincideCategoria && coincideFiltroEstado;
     })
     .sort((a, b) => {
-      const stockA = a.variaciones?.reduce((acc, v) => acc + Number(v.stock || 0), 0) ?? Number(a.stock || 0);
-      const stockB = b.variaciones?.reduce((acc, v) => acc + Number(v.stock || 0), 0) ?? Number(b.stock || 0);
+      const stockA = a.variaciones?.reduce((acc, v) => acc + obtenerStockVariacion(v), 0) ?? Number(a.stock || 0);
+      const stockB = b.variaciones?.reduce((acc, v) => acc + obtenerStockVariacion(v), 0) ?? Number(b.stock || 0);
 
       switch (criterioOrden) {
         case "created_at_desc": {
@@ -289,6 +375,7 @@ export default function TablaGestionProductos({
         default: return 0;
       }
     });
+
 
   const totalPaginas = Math.ceil(productosFiltrados.length / productosPorPagina) || 1;
   const indiceInicial = (paginaActual - 1) * productosPorPagina;
@@ -1283,13 +1370,42 @@ export default function TablaGestionProductos({
                   <option value="stock_desc">Stock: Mayor a Menor</option>
                 </select>
               </div>
-              <div className="hidden md:block min-w-[220px]">
-                <select value={categoriaSeleccionada} onChange={(e) => setCategoriaSeleccionada(e.target.value)} className="w-full px-4 py-3 bg-white border border-stone-200 rounded-2xl text-sm outline-none focus:border-stone-900 shadow-sm text-stone-700 font-bold cursor-pointer">
+              <div className="hidden md:flex items-center gap-2">
+                <select
+                  value={categoriaSeleccionada}
+                  onChange={(e) => {
+                    setCategoriaSeleccionada(e.target.value);
+                    setSubcategoriaSeleccionada("todas");
+                  }}
+                  className="px-4 py-3 bg-white border border-stone-200 rounded-2xl text-sm outline-none focus:border-stone-900 shadow-sm text-stone-700 font-bold cursor-pointer"
+                >
                   <option value="todas">Todas las categorías</option>
-                  <option value="agotados" className="text-red-600 font-bold">🚫 Productos Agotados</option>
-                  {categorias.map((cat) => (<option key={cat.id} value={cat.id}>{cat.nombre}</option>))}
+                  <option value="agotados" className="text-red-600 font-bold">
+                    🚫 Productos Agotados
+                  </option>
+                  {categoriasPrincipales.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.nombre}
+                    </option>
+                  ))}
                 </select>
+
+                {subcategoriasDisponibles.length > 0 && (
+                  <select
+                    value={subcategoriaSeleccionada}
+                    onChange={(e) => setSubcategoriaSeleccionada(e.target.value)}
+                    className="px-4 py-3 bg-white border border-stone-200 rounded-2xl text-sm outline-none focus:border-stone-900 shadow-sm text-stone-700 font-bold cursor-pointer"
+                  >
+                    <option value="todas">Todas en esta categoría</option>
+                    {subcategoriasDisponibles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.nombre}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
+
             </div>
 
             {/* FILTROS RÁPIDOS DE STOCK */}

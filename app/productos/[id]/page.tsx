@@ -64,32 +64,34 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
   const id = resolvedParams.id;
 
 
-  // Traemos el producto con sus relaciones (incluyendo guia_tallas_general_url de categorias)
+    // Traemos el producto con sus relaciones (incluyendo parent_id)
   const { data: producto, error } = await supabase
     .from("productos")
     .select(`
       *,
       categorias (
-        nombre, 
-        guia_tallas_hombre_url, 
-        guia_tallas_mujer_url, 
-        guia_tallas_ninos_url, 
+        id,
+        nombre,
+        parent_id,
+        guia_tallas_hombre_url,
+        guia_tallas_mujer_url,
+        guia_tallas_ninos_url,
         guia_tallas_ninas_url,
         guia_tallas_general_url
       ),
       variaciones (*),
-      imagenes_producto (*) 
+      imagenes_producto (*)
     `)
     .eq("id", id)
-    .eq("disponible_en_linea", true) // 👈 Agregas esta validación
+    .eq("disponible_en_linea", true)
     .single();
 
   if (error || !producto) {
     notFound();
   }
 
-  // Traemos prendas similares
-  const { data: similaresData } = await supabase
+  // 1. Primero buscamos prendas de la misma categoría/subcategoría exacta
+  const { data: mismosCatData } = await supabase
     .from("productos")
     .select(`
       id,
@@ -99,48 +101,64 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
       categorias (nombre)
     `)
     .eq("categoria_id", producto.categoria_id)
-    .eq("disponible_en_linea", true) // 👈 Agregas esta validación
+    .eq("disponible_en_linea", true)
     .neq("id", id)
     .limit(4);
-  
-    
-  // 1. Obtener el ID de "Sucursal Matriz"
-  const { data: sucursalMatriz } = await supabase
-    .from("sucursales")
-    .select("id, nombre")
-    .eq("nombre", "Sucursal Matriz")
-    .maybeSingle();
 
-  const listaVariaciones = Array.isArray(producto.variaciones) ? producto.variaciones : [];
-  const variacionIds = listaVariaciones.map((v: any) => v.id).filter(Boolean);
+  const similaresMap = new Map<string, any>();
+  (mismosCatData || []).forEach((item: any) => similaresMap.set(item.id, item));
 
-  const mapaStockMatriz = new Map<string, number>();
+  // 2. Si faltan para llegar a 4, completamos con categorías de la misma rama (padre o hermanas)
+  const categoriaActual = Array.isArray(producto.categorias)
+    ? producto.categorias[0]
+    : producto.categorias;
 
-  // 2. Consultar stock_sucursales solo para Sucursal Matriz
-  if (sucursalMatriz?.id && variacionIds.length > 0) {
-    const { data: stocksMatriz, error: errorStockMatriz } = await supabase
-      .from("stock_sucursales")
-      .select("variacion_id, stock")
-      .eq("sucursal_id", sucursalMatriz.id)
-      .in("variacion_id", variacionIds);
+  if (similaresMap.size < 4 && producto.categoria_id) {
+    const idsRama = new Set<string>();
 
-    if (!errorStockMatriz && stocksMatriz) {
-      stocksMatriz.forEach((row: any) => {
-        mapaStockMatriz.set(row.variacion_id, Number(row.stock) || 0);
-      });
+    if (categoriaActual?.parent_id) {
+      idsRama.add(String(categoriaActual.parent_id));
+      const { data: hermanas } = await supabase
+        .from("categorias")
+        .select("id")
+        .eq("parent_id", categoriaActual.parent_id);
+      (hermanas || []).forEach((h: any) => idsRama.add(String(h.id)));
+    } else {
+      const { data: hijas } = await supabase
+        .from("categorias")
+        .select("id")
+        .eq("parent_id", producto.categoria_id);
+      (hijas || []).forEach((h: any) => idsRama.add(String(h.id)));
+    }
+
+    idsRama.delete(String(producto.categoria_id));
+
+    if (idsRama.size > 0) {
+      const { data: extrasRama } = await supabase
+        .from("productos")
+        .select(`
+          id,
+          nombre,
+          precio_menudeo,
+          imagen_principal_url,
+          categorias (nombre)
+        `)
+        .in("categoria_id", Array.from(idsRama))
+        .eq("disponible_en_linea", true)
+        .neq("id", id)
+        .limit(8);
+
+      for (const extra of extrasRama || []) {
+        if (similaresMap.size >= 4) break;
+        if (!similaresMap.has(extra.id)) {
+          similaresMap.set(extra.id, extra);
+        }
+      }
     }
   }
 
-  // 3. Reemplazar el stock de cada variación por el stock real de Sucursal Matriz
-  const productoConStockMatriz = {
-    ...producto,
-    variaciones: listaVariaciones.map((v: any) => ({
-      ...v,
-      stock: mapaStockMatriz.has(v.id) ? mapaStockMatriz.get(v.id)! : 0,
-    })),
-  };
+  const prendasSimilares = Array.from(similaresMap.values());
 
-  const prendasSimilares = (similaresData || []) as any[];
  
 
   return (
