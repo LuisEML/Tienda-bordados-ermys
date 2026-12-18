@@ -159,7 +159,41 @@ export default async function ProductoDetalle({ params }: { params: Promise<{ id
 
   const prendasSimilares = Array.from(similaresMap.values());
 
- 
+  // 1. Obtener el ID de "Sucursal Matriz"
+  const { data: sucursalMatriz } = await supabase
+    .from("sucursales")
+    .select("id, nombre")
+    .eq("nombre", "Sucursal Matriz")
+    .maybeSingle();
+
+  const listaVariaciones = Array.isArray(producto.variaciones) ? producto.variaciones : [];
+  const variacionIds = listaVariaciones.map((v: any) => v.id).filter(Boolean);
+
+  const mapaStockMatriz = new Map<string, number>();
+
+  // 2. Consultar stock_sucursales solo para Sucursal Matriz
+  if (sucursalMatriz?.id && variacionIds.length > 0) {
+    const { data: stocksMatriz, error: errorStockMatriz } = await supabase
+      .from("stock_sucursales")
+      .select("variacion_id, stock")
+      .eq("sucursal_id", sucursalMatriz.id)
+      .in("variacion_id", variacionIds);
+
+    if (!errorStockMatriz && stocksMatriz) {
+      stocksMatriz.forEach((row: any) => {
+        mapaStockMatriz.set(row.variacion_id, Number(row.stock) || 0);
+      });
+    }
+  }
+
+  // 3. Reemplazar el stock de cada variación por el stock real de Sucursal Matriz
+  const productoConStockMatriz = {
+    ...producto,
+    variaciones: listaVariaciones.map((v: any) => ({
+      ...v,
+      stock: mapaStockMatriz.has(v.id) ? mapaStockMatriz.get(v.id)! : 0,
+    })),
+  };
 
   return (
     <main className="min-h-screen bg-stone-50 py-12 md:py-20 px-6">
